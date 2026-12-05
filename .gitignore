@@ -1,0 +1,35 @@
+# ---- 构建产物（27 MB，用 PyInstaller 现场生成就行）----
+/build/
+/dist/
+*.spec
+
+# ---- Python 缓存 ----
+__pycache__/
+*.pyc
+*.pyo
+
+# ---- 运行时产物 ----
+# srun_watch.log 里带着学号明文，绝不能进仓库
+srun_watch.log
+diag.txt
+
+# ---- 本地凭据（账号密码在这里，永远不要提交）----
+config.json
+
+# ---- 截图 / 临时测试脚本 ----
+shot*.png
+icon_preview.png
+_gui_demo.py
+_test_*.py
+*_bak.py
+
+# ---- 打包产物 ----
+*.zip
+
+# ---- 从学校门户抓下来的第三方前端代码，不随仓库分发 ----
+Portal.js
+all.min.js
+main.js
+Utils.js
+creater.js
+probe_page.html
