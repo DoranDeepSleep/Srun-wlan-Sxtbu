@@ -21,7 +21,8 @@
   python srun_login.py --debug    打印全部计算值与原始响应
   python srun_login.py --test     用假账号自检加密链路(不碰你的真实账号)
 
-首次使用: 把 PASSWORD 改成你的密码。
+账号密码不在本文件里: 打开界面 (SrunWlan.exe / gui.py) 填写, 或编辑
+%APPDATA%\\SrunWlan\\config.json 。
 """
 import base64
 import hashlib
@@ -369,8 +370,9 @@ def main():
             print("  ✅ 加密链路通过(报的是账号/密码类错误，而不是校验错)")
         return
 
-    if PASSWORD == "CHANGE_ME":
-        sys.exit("请先打开脚本，把 PASSWORD 改成你的密码(或先跑 --test 自检)。")
+    if not str(PASSWORD or ""):
+        sys.exit("密码是空的。请打开界面 (SrunWlan.exe / gui.py) 填写, 或编辑 %s"
+                 % config.appdir.CONFIG_PATH)
 
     username = USERNAME + DOMAIN
     st = query_status(op, ip)

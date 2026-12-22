@@ -83,14 +83,41 @@ def pid_image(pid):
     return text.split('","')[0].strip('"').lower()
 
 
-def _is_ours(image):
-    """占端口的进程是不是我们的守护(源码模式的 python 或打包后的 exe)。"""
+def proc_cmdline(pid):
+    """进程的完整命令行(用来确认占端口的是不是我们的守护), 查不到返回空串。"""
+    ps = ("$p = Get-CimInstance Win32_Process -Filter 'ProcessId=%d' "
+          "-ErrorAction SilentlyContinue; if ($p) { $p.CommandLine }" % pid)
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20,
+                           creationflags=CREATE_NO_WINDOW)
+    except Exception:
+        return ""
+    try:
+        return p.stdout.decode("mbcs", "replace").strip()
+    except Exception:
+        return p.stdout.decode("utf-8", "replace").strip()
+
+
+def _is_ours(image, pid=None):
+    """占端口的进程是不是我们的守护(源码模式的 python 或打包后的 exe)。
+
+    只看映像名不够: 别的 python 程序也可能占着这个端口, 误杀它就糟了。
+    所以还要看命令行里有没有我们的脚本名 / --daemon; 查不到就当"不是"。
+    """
     if image in ("python.exe", "pythonw.exe", "python3.exe"):
-        return True
+        if pid is None:
+            return False
+        return "srun_watch.py" in proc_cmdline(pid).lower()
     names = {"srunwlan.exe"}
     if APP_EXE:
         names.add(os.path.basename(APP_EXE).lower())
-    return image in names
+    if image not in names:
+        return False
+    if pid is None:
+        return True
+    cmd = proc_cmdline(pid).lower()
+    return bool(cmd) and "--daemon" in cmd
 
 
 def daemon_pid():
@@ -98,7 +125,7 @@ def daemon_pid():
     pid = listen_pid()
     if pid is None:
         return None
-    return pid if _is_ours(pid_image(pid)) else None
+    return pid if _is_ours(pid_image(pid), pid) else None
 
 
 def kill_pid(pid):

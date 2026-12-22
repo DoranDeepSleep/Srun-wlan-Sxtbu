@@ -7,6 +7,7 @@
 
 界面只是个遥控器: 自动连接跑在独立的守护进程里, 关掉窗口它也继续工作。
 """
+import json
 import os
 import queue
 import sys
@@ -269,7 +270,7 @@ class RoundEntry(tk.Canvas):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("校园网自动连接")
+        self.title("校园网自动连接 v%s" % config.VERSION)
         self.configure(bg=C_BG)
         self.minsize(520, 600)
         self.geometry("576x692")
@@ -332,6 +333,7 @@ class App(tk.Tk):
         self.v_pass = tk.StringVar()
         self.v_host = tk.StringVar(value=self.cfg.get("portal_host") or "10.10.10.10")
         self.v_acid = tk.StringVar(value=str(self.cfg.get("ac_id") or "4"))
+        self.v_interval = tk.StringVar(value=str(self.cfg.get("check_interval") or 30))
         self.v_show = tk.BooleanVar(value=False)
 
         self.v_user.set(self.cfg.get("username") or "")
@@ -343,9 +345,9 @@ class App(tk.Tk):
         form.columnconfigure(1, weight=1)
         row = [0]
 
-        def add_row(label, var, secret=False):
+        def add_row(label, var, secret=False, w=7):
             tk.Label(form, text=label, font=(FONT, 10), bg=C_CARD, fg=C_TEXT,
-                     width=7, anchor="w").grid(row=row[0], column=0,
+                     width=w, anchor="w").grid(row=row[0], column=0,
                                                padx=(14, 8), pady=(11, 11), sticky="w")
             ent = RoundEntry(form, textvariable=var, show="●" if secret else "")
             ent.grid(row=row[0], column=1, padx=(0, 14), pady=(11, 11), sticky="ew")
@@ -371,8 +373,10 @@ class App(tk.Tk):
         add_row("门户地址", self.v_host)
         add_sep()
         add_row("ac_id", self.v_acid)
+        add_sep()
+        add_row("检查间隔(秒)", self.v_interval, w=11)
 
-        tk.Label(f, text="密码只存在这台电脑上, 不会上传。", font=(FONT, 9),
+        tk.Label(f, text="密码加密存在这台电脑上, 不会上传。", font=(FONT, 9),
                  bg=C_BG, fg=C_MUTED).pack(side="bottom", anchor="w",
                                            padx=26, pady=(0, 12))
 
@@ -393,10 +397,19 @@ class App(tk.Tk):
         if not user or not pwd:
             self._toast("账号和密码都要填", "err")
             return
+        try:
+            ival = int(str(self.v_interval.get()).strip() or "30")
+        except ValueError:
+            self._toast("检查间隔要填整数秒, 比如 30", "err")
+            return
+        if ival < 10 or ival > 3600:
+            self._toast("检查间隔要在 10 - 3600 秒之间", "err")
+            return
         cfg = dict(self.cfg)
         cfg.update(username=user, password=pwd,
                    portal_host=self.v_host.get().strip() or "10.10.10.10",
-                   ac_id=self.v_acid.get().strip() or "4")
+                   ac_id=self.v_acid.get().strip() or "4",
+                   check_interval=ival)
         try:
             self.cfg = config.save(cfg)
         except OSError as e:
@@ -405,6 +418,21 @@ class App(tk.Tk):
         L.apply_config(self.cfg)
         self._enter_main()
         self._poll_status(force=True)
+        if core.port_busy():
+            # 守护虽然会自己重读配置, 但它可能正睡在 30 分钟的错误冷却里,
+            # 所以这里直接把它重启一遍, 新密码马上生效
+            self._toast("配置已保存, 正在重启自动连接 ...", "ok")
+            self._run(self._restart_daemon_for_config, "cfgsaved")
+
+    def _restart_daemon_for_config(self):
+        """让正在跑的守护换上新配置: 停掉再起。"""
+        ok, msg = core.stop_daemon()
+        if not ok:
+            return False, "重启自动连接失败: %s" % msg
+        ok, msg = core.start_daemon()
+        if not ok:
+            return False, "自动连接重启失败: %s" % msg
+        return True, "自动连接已用新配置重启"
 
     def _cancel_setup(self):
         if config.has_credentials(self.cfg):
@@ -493,7 +521,10 @@ class App(tk.Tk):
         box.columnconfigure(0, weight=1)
         box.rowconfigure(1, weight=1)
         tk.Label(box, text="日志", font=(FONT, 9, "bold"), bg=C_CARD,
-                 fg=C_MUTED).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+                 fg=C_MUTED).grid(row=0, column=0, sticky="w", pady=(0, 6))
+        RoundButton(box, text="导出诊断包", command=self.export_diag, kind="quiet",
+                    font=(FONT, 9), height=26, width=90).grid(
+            row=0, column=1, sticky="e", pady=(0, 6))
         self.txt = tk.Text(box, height=8, font=("Consolas", 9), bg=C_CARD, fg="#3C3C43",
                            relief="flat", bd=0, wrap="char", state="disabled",
                            highlightthickness=0, insertbackground=C_TEXT)
@@ -520,6 +551,7 @@ class App(tk.Tk):
         self.v_pass.set(self.cfg.get("password") or "")
         self.v_host.set(self.cfg.get("portal_host") or "10.10.10.10")
         self.v_acid.set(str(self.cfg.get("ac_id") or "4"))
+        self.v_interval.set(str(self.cfg.get("check_interval") or 30))
         self.btn_setup_cancel.configure(text="取消" if not first_time else "退出")
 
     # ------------------------------------------------------------ 提示
@@ -613,6 +645,11 @@ class App(tk.Tk):
             ok, msg = payload
             self._toast(("✓ " if ok else "✗ ") + msg, "ok" if ok else "err")
             self._dpid_ts = 0.0          # 让下一次 tick 立刻重查 PID
+            self._tick()
+        elif tag == "cfgsaved":
+            ok, msg = payload
+            self._toast(("✓ " if ok else "✗ ") + msg, "ok" if ok else "err")
+            self._dpid_ts = 0.0
             self._tick()
         elif tag == "dpid":
             self._dpid_pending = False
@@ -809,10 +846,73 @@ class App(tk.Tk):
         self.txt.configure(state="disabled")
 
 
+    # ------------------------------------------------------------ 诊断包
+    def export_diag(self):
+        """把日志(学号打码) + 去密码的配置 + 运行状态打成一个 zip, 方便发给别人排查。"""
+        from tkinter import filedialog, messagebox
+        ts = time.strftime("%Y%m%d_%H%M")
+        desk = os.path.expanduser("~")
+        d = os.path.join(desk, "Desktop")
+        if os.path.isdir(d):
+            desk = d
+        path = filedialog.asksaveasfilename(
+            parent=self, title="导出诊断包",
+            initialdir=desk, initialfile="校园网诊断_%s.zip" % ts,
+            defaultextension=".zip", filetypes=[("ZIP 压缩包", "*.zip")])
+        if not path:
+            return
+        try:
+            self._write_diag_zip(path)
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e), parent=self)
+            return
+        self._toast("✓ 诊断包已导出: %s" % path, "ok")
+
+    def _write_diag_zip(self, path):
+        """写入诊断包。日志里的学号、配置里的密码都要清掉再收进去。"""
+        import zipfile
+        import appdir
+        u = (self.cfg.get("username") or "").strip()
+
+        def scrub(t):
+            return t.replace(u, mask_user(u)) if u else t
+
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for cand in (core.W.LOG, core.W.LOG + ".1"):
+                try:
+                    with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                        lines = f.readlines()[-2000:]
+                except OSError:
+                    continue
+                z.writestr(os.path.basename(cand), scrub("".join(lines)))
+            safe = dict(self.cfg)
+            safe["password"] = ""
+            safe["password_dpapi"] = ""
+            if u:
+                safe["username"] = mask_user(u)
+            z.writestr("config.json", json.dumps(safe, ensure_ascii=False, indent=2))
+            info = [
+                "version       = %s" % config.VERSION,
+                "frozen        = %s" % core.FROZEN,
+                "python        = %s" % sys.version.replace("\n", " "),
+                "platform      = %s" % sys.platform,
+                "HERE          = %s" % core.HERE,
+                "config        = %s" % appdir.CONFIG_PATH,
+                "log           = %s" % core.W.LOG,
+                "port_busy     = %s" % core.port_busy(),
+                "daemon_pid    = %s" % core.daemon_pid(),
+                "autostart     = %s" % (core.autostart_enabled(),),
+                "autostart_cmd = %s" % core.autostart_command(),
+                "check_interval= %s" % self.cfg.get("check_interval"),
+            ]
+            z.writestr("diag.txt", "\n".join(info) + "\n")
+
+
 def write_diag():
     """--diag: 把运行时关键信息写到 %APPDATA%\\SrunWlan\\diag.txt (打包后无控制台, 排错用)。"""
     import appdir
     lines = [
+        "version     = %s" % config.VERSION,
         "frozen      = %s" % core.FROZEN,
         "sys.executable = %s" % sys.executable,
         "APP_EXE     = %s" % core.APP_EXE,

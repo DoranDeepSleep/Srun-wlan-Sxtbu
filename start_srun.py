@@ -20,6 +20,8 @@ import time
 import traceback
 import winreg
 
+import appdir
+import config
 import srun_login as L
 import srun_watch as W
 
@@ -441,8 +443,22 @@ def do_disconnect():
 
     print("  当前在线  IP=%s  账号=%s" % (ip, st.get("user_name")))
 
-    if _thr is not None and _thr.is_alive():
-        print("  ⚠ 自动连接正在运行, 断开后它 %d 秒内就会把你重新连上。" % W.CHECK_INTERVAL)
+    # 自动连接可能在两个地方: 本窗口的线程, 或开机自启起的后台守护进程(占着锁端口)
+    auto_in_window = _thr is not None and _thr.is_alive()
+    auto_bg = False
+    if not auto_in_window and _port_busy():
+        auto_bg = True
+    if auto_in_window or auto_bg:
+        try:
+            interval = W.interval_of(W.config.load())
+        except Exception:
+            interval = W.CHECK_INTERVAL
+        if auto_bg:
+            pid = _background_daemon_pid()
+            print("  ⚠ 自动连接正在后台守护进程里运行%s, 断开后它 %d 秒内就会把你重新连上。"
+                  % (" (PID %d)" % pid if pid else "", interval))
+        else:
+            print("  ⚠ 自动连接正在运行, 断开后它 %d 秒内就会把你重新连上。" % interval)
         ans = input("  要先停掉自动连接吗? (Y/n): ").strip().lower()
         if ans in ("", "y", "yes"):
             stop_auto()
@@ -477,8 +493,9 @@ def do_disconnect():
 # ---------------------------------------------------------------- 主循环
 def main():
     init_console()
-    if L.PASSWORD == "CHANGE_ME":
-        print("PASSWORD 还没配置, 请先编辑 srun_login.py")
+    if not config.has_credentials():
+        print("账号密码还没配置。请打开界面 (SrunWlan.exe / gui.py) 填写, 或编辑 %s"
+              % appdir.CONFIG_PATH)
         return
 
     while True:

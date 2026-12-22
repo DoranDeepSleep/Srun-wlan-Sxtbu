@@ -1,5 +1,6 @@
 # 校园网自动登录（深澜 SRun 门户）
 
+当前版本 **1.1.0**（改动见 [CHANGELOG.md](CHANGELOG.md)，协议 [MIT](LICENSE)）。
 针对 `10.10.10.10` 的 **深澜 SRun Portal 认证**（`theme=pro`，`SRunCGIAuthIntfSvr V1.18 B20250103`）。
 
 ## 文件
@@ -12,8 +13,7 @@
 | `config.py` / `appdir.py` | 配置读写；配置与日志放 `%APPDATA%\SrunWlan\` |
 | `start_srun.py` | **控制台菜单版**（并存，排错用）：`1` 开始连接 / `2` 自动连接 / `0` 取消自动连接 / `4` 打开开机自启 / `5` 关闭开机自启 / `9` 断开连接 |
 | `srun_login.py` | 单次登录 / 查状态 / 自检，零依赖（只用标准库）；**凭据从 `config.json` 读，不再硬编码** |
-| `srun_watch.py` | 守护进程：每 30 秒查一次，掉线自动重登，失败指数退避 |
-| `self_login.py` | 登录**自助服务平台**校验账号密码用（和准入会话无关，不影响上网） |
+| `srun_watch.py` | 守护进程：按 `check_interval` 轮询（默认 30 秒），掉线自动重登，失败指数退避；改了配置会自动重读 |
 | `安装自启.ps1` | 把「登录后自动跑守护」写进当前用户的**注册表 Run 项**（不需要管理员） |
 | `icon.ico` | 程序图标（Pillow 画的：蓝底 + WiFi 弧） |
 | `probe_portal.py` / `probe_page.html` | 排查用的抓取工具和页面快照，可删 |
@@ -95,9 +95,10 @@ chksum = SHA1( token+user + token+hmd5 + token+acid + token+ip
 ```
 
 - 第一次运行没有凭据时，会在同一个窗口里显示**填写账号密码**的页面（不弹二级窗）
-- 「设置」随时改账号 / 密码 / 门户地址 / ac_id，保存后立刻生效（调 `L.apply_config()`，不用重启）
+- 「设置」随时改账号 / 密码 / 门户地址 / ac_id / **检查间隔(秒)**；保存后立刻生效，若后台守护在跑会自动重启它（不用手动重启）
 - 状态每 4 秒自动查一次；网络请求都在 worker 线程里跑，界面不会假死
 - 日志区读 `%APPDATA%\SrunWlan\srun_watch.log`，显示末 60 行
+- 日志标题右边有「**导出诊断包**」：把日志(学号打码) + 去密码的配置 + 运行状态打成一个 zip，发给别人排查用
 - 「自动连接」「开机自启」两行右侧按钮就地开关；开机自启若指向旧位置会显示橙色 `● 已开启 (指向旧位置)`
 - 关窗口不会停后台守护，守护是独立进程（exe 版就是 `SrunWlan.exe --daemon`）
 
@@ -113,7 +114,7 @@ SrunWlan.exe --diag     # 把 frozen 状态、APP_EXE、daemon 命令、日志�
 
 ```
   1  开始连接        立即认证一次
-  2  自动连接        后台常驻，每 30 秒检查，掉线自动重连
+  2  自动连接        后台常驻，按 check_interval 检查（默认 30 秒），掉线自动重连
   0  取消自动连接    停掉上面那个后台守护
   4  打开开机自启    以后登录 Windows 就自动在后台连网
   5  关闭开机自启    取消上面那个自启
@@ -130,7 +131,8 @@ SrunWlan.exe --diag     # 把 frozen 状态、APP_EXE、daemon 命令、日志�
 > `9` 断开连接走的是门户「注销」按钮的同一个接口（`action=logout`，只要账号 / 本机 IP / ac_id）。
 > 本校园网开了**无感知认证 / MAC 绑定**，注销后大约 1.5 秒 NAS 会把你自动连回来，
 > 所以按完 `9` 常常会看到「⚠ 但你又自动上线了」。真要断网得关 WiFi 或去自助服务解绑设备。
-> 另外自动连接开着时按 `9`，它会先问你要不要停掉守护，否则 30 秒内又被连上。
+> 另外自动连接开着时按 `9`，它会先问你要不要停掉守护，否则 check_interval 秒内又被连上。
+> （本窗口线程在跑、或后台守护进程在跑，两种都会提示。）
 
 ### 1. 填密码
 填账号密码有三种方式，随便挑一种：
@@ -144,10 +146,16 @@ SrunWlan.exe --diag     # 把 frozen 状态、APP_EXE、daemon 命令、日志�
   "portal_host": "10.10.10.10",
   "ac_id": "4",
   "username": "你的学号",
-  "password": "你的密码",
+  "password": "",
+  "password_dpapi": "AQAAANCMnd8BFdERjHoAwE/...",
   "check_interval": 30
 }
 ```
+
+> 密码不再明文落盘：存在 `%APPDATA%\SrunWlan\config.json` 的是 **Windows DPAPI 密文**
+> （`password_dpapi`，只有本机当前 Windows 用户能解开，不需要额外依赖）。
+> 手动写配置时可以直接填 `"password": "你的密码"`，下次用界面保存会自动加密。
+> `check_interval` 是轮询秒数（10–3600，默认 30），守护进程每轮都会重读配置，改完自动生效。
 
 > `srun_login.py` 里已经**没有**硬编码凭据了，模块加载时从 `config.json` 读；
 > 没有配置文件时 `srun_login.py --check` 会直接提示去配置，不会发出空账号请求。
