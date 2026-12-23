@@ -19,12 +19,21 @@ if (-not (Test-Path $cfg)) {
 }
 
 # 优先用 pythonw.exe（静默后台，不弹黑窗口）
-$py = Get-Command python.exe -ErrorAction SilentlyContinue
-if ($py) { $pydir = Split-Path $py.Source } else { $pydir = 'D:\Python3.14.7' }
-$pyw = Join-Path $pydir 'pythonw.exe'
-if (-not (Test-Path $pyw)) {
-    $pyw = Join-Path $pydir 'python.exe'
-    Write-Host '未找到 pythonw.exe，改用 python.exe（登录时会闪一个控制台窗口）' -ForegroundColor Yellow
+$pywCmd = Get-Command pythonw.exe -ErrorAction SilentlyContinue
+$pyCmd = Get-Command python.exe -ErrorAction SilentlyContinue
+if ($pywCmd) {
+    $pyw = $pywCmd.Source
+} elseif ($pyCmd) {
+    $beside = Join-Path (Split-Path $pyCmd.Source) 'pythonw.exe'
+    if (Test-Path $beside) {
+        $pyw = $beside
+    } else {
+        $pyw = $pyCmd.Source
+        Write-Host '未找到 pythonw.exe，改用 python.exe（登录时会闪一个控制台窗口）' -ForegroundColor Yellow
+    }
+} else {
+    Write-Host '!! 找不到 Python。请先安装 Python，并确认 python.exe 或 pythonw.exe 在 PATH 里。' -ForegroundColor Yellow
+    exit 1
 }
 
 $cmd = '"' + $pyw + '" "' + $watch + '"'

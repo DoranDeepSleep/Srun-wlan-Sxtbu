@@ -6,7 +6,7 @@
   · 守护进程跑起来时在托盘留一个图标, 方便确认「还在帮我看着」
   · 创建失败绝不影响守护/界面继续跑
   · 零第三方依赖(ctypes + Shell_NotifyIconW)
-  · 右键菜单: 打开主界面(若可) / 退出守护
+  · 右键菜单: 打开主界面(若可) / 退出（隐藏托盘图标并关掉主界面，后台守护继续运行）
 
 GUI 也可以挂一个托盘: 关闭窗口时隐藏到托盘, 左键单击恢复。
 
@@ -918,7 +918,7 @@ def open_gui():
 
 
 def try_start_daemon_tray(stop_event=None, get_tip=None):
-    """给 srun_watch 用: 起托盘, 退出菜单会 set stop_event。
+    """给 srun_watch 用: 起托盘。右键「退出」隐藏图标并关掉主界面，不停止守护。
 
     返回 TrayIcon 或 None。
     """
