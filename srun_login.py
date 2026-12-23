@@ -320,6 +320,9 @@ def is_ok(res):
 
 
 def main():
+    note = config.take_startup_notice()
+    if note:
+        print(("⚠ " if config.plaintext_state() == config.PLAINTEXT_FAILED else "✓ ") + note)
     if not config.has_credentials() and "--test" not in ARGS:
         sys.exit("还没有配置账号密码。\n"
                  "  请双击 gui.py(或 exe) 在界面里填写, 或手动创建:\n"

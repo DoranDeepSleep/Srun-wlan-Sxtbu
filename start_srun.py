@@ -22,8 +22,11 @@ import winreg
 
 import appdir
 import config
+import core
 import srun_login as L
 import srun_watch as W
+import netcheck
+import stats
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -55,7 +58,7 @@ def header():
 def status_line():
     running = _thr is not None and _thr.is_alive()
     if running:
-        print("  自动连接 : ● 运行中 (本窗口, 每 %d 秒检查一次)" % W.CHECK_INTERVAL)
+        print("  自动连接 : ● 运行中 (本窗口, 每 %d 秒检查一次)" % W.interval_of(config.load()))
     else:
         pid = _background_daemon_pid()
         if pid is not None:
@@ -67,7 +70,47 @@ def status_line():
         print("  开机自启 : ● 已开启 (%s)" % where)
     else:
         print("  开机自启 : ○ 已关闭")
+    # 认证 vs 外网 + 统计(失败不影响菜单)
+    try:
+        net_line = _net_status_line()
+        if net_line:
+            print("  网络状态 : %s" % net_line)
+    except Exception as e:
+        print("  网络状态 : (查询失败: %s)" % e)
+    try:
+        print("  统计     : %s" % stats.format_summary())
+    except Exception:
+        pass
     print(BAR)
+
+
+def _net_status_line():
+    """同步查一次门户 + 外网, 给菜单顶栏看。超时较短, 卡住也不超过几秒。"""
+    if not config.has_credentials(config.load()):
+        return "还没配置账号"
+    op = L.new_opener()
+    ip, acid, err = L.get_portal_ip(op)
+    if err:
+        try:
+            stats.note_state("portal_down")
+        except Exception:
+            pass
+        return "门户不可达"
+    st = L.query_status(op, ip)
+    if not L.is_ok(st):
+        try:
+            stats.note_state("offline")
+        except Exception:
+            pass
+        return "未认证 (IP=%s)" % (ip or "?")
+    ok, detail = netcheck.check_internet(timeout=2.5)
+    try:
+        stats.note_state("online" if ok else "auth_only")
+    except Exception:
+        pass
+    if ok:
+        return "已认证 · 可上网 (%s, IP=%s)" % (detail, ip or "?")
+    return "已认证 · 无法上网 (%s, IP=%s)" % (detail[:40], ip or "?")
 
 
 # ---------------------------------------------------------------- 自启动开关
@@ -196,47 +239,15 @@ def _print_kill_hint():
           'ForEach-Object { Stop-Process -Id $_.ProcessId -Force }')
 
 
-def _listen_pid(port=None):
-    """从 netstat -ano 里找出监听锁端口的 PID; 找不到返回 None。"""
-    port = port or W.LOCK_PORT
-    try:
-        p = subprocess.run(["netstat", "-ano", "-p", "TCP"],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
-    except Exception:
-        return None
-    text = p.stdout.decode("gbk", "replace")
-    suffix = ":%d" % port
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) >= 5 and parts[1].endswith(suffix) and parts[3].upper() == "LISTENING":
-            try:
-                return int(parts[4])
-            except ValueError:
-                pass
-    return None
-
-
-def _pid_image(pid):
-    """进程映像名(小写), 查不到返回空串。"""
-    try:
-        p = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
-    except Exception:
-        return ""
-    text = p.stdout.decode("gbk", "replace").strip()
-    if not text.startswith('"'):
-        return ""
-    return text.split('","')[0].strip('"').lower()
-
-
 def _background_daemon_pid():
-    """占着锁端口的若是 python/pythonw, 就认定是开机自启起的守护, 返回它的 PID。"""
-    pid = _listen_pid()
-    if pid is None:
-        return None
-    if _pid_image(pid) in ("python.exe", "pythonw.exe", "python3.exe"):
-        return pid
-    return None
+    """后台守护进程的 PID, 没有(或占端口的不是我们的守护)则返回 None。
+
+    和界面版共用 core.daemon_pid() 的识别: 先找监听锁端口 47777 的进程,
+    再看它的命令行 —— 源码模式必须包含 srun_watch.py, exe 模式必须包含 --daemon。
+    只看进程名是 python/pythonw 会把别的 python 程序误当成守护, 停的时候就误杀了;
+    而且认不出 SrunWlan.exe --daemon 这种打包版守护。
+    """
+    return core.daemon_pid()
 
 
 def _kill_pid(pid):
@@ -332,11 +343,12 @@ def start_auto():
         return
     if _port_busy():
         pid = _background_daemon_pid()
+        if pid is None:
+            print("\n[2] 自动连接 —— 启动不了")
+            print("✗ 端口 %d 被别的程序占用, 不是我们的守护, 没有动它" % W.LOCK_PORT)
+            return
         print("\n[2] 自动连接 —— 已经在运行了, 无需重复开启")
-        if pid is not None:
-            print("● 后台守护进程正在工作 (PID %d)" % pid)
-        else:
-            print("● 端口 %d 已被占用, 说明已经有一个自动连接在跑" % W.LOCK_PORT)
+        print("● 后台守护进程正在工作 (PID %d)" % pid)
         print("  想停下来的话, 回到菜单按 0")
         return
 
@@ -350,7 +362,7 @@ def start_auto():
             time.sleep(0.25)
         if _port_busy():
             print("✓ 后台守护已启动 (PID %s)" % (_background_daemon_pid() or pid))
-            print("  每 %d 秒检查一次, 掉线自动重连" % W.CHECK_INTERVAL)
+            print("  每 %d 秒检查一次, 掉线自动重连" % W.interval_of(config.load()))
             print("  关掉本窗口它也不会停; 想停就回到菜单按 0")
             return
         print("  后台进程起来了但没拿到锁端口, 改用本窗口线程兜底")
@@ -378,13 +390,13 @@ def stop_auto(quiet=False):
         if not _port_busy():
             print("\n[0] 取消自动连接 —— 当前本来就没在自动连接")
             return
-        # 本窗口没在跑, 但开机自启那个守护进程占着锁端口 -> 直接把那个进程停掉
-        print("\n[0] 取消自动连接 —— 本窗口没在跑, 但后台有一个守护进程, 正在停掉它 ...")
+        # 本窗口没在跑, 但锁端口被占着: 先确认占端口的确实是我们的守护, 再停它
         pid = _background_daemon_pid()
         if pid is None:
-            print("✗ 端口 %d 被占用, 但拿不到对应的 Python 进程 (PID 未知)" % W.LOCK_PORT)
-            _print_kill_hint()
+            print("\n[0] 取消自动连接 —— 没有停任何进程")
+            print("✗ 端口 %d 被占用, 但占着它的不是我们的守护进程, 为避免误杀没有结束它" % W.LOCK_PORT)
             return
+        print("\n[0] 取消自动连接 —— 本窗口没在跑, 但后台有一个守护进程, 正在停掉它 ...")
         _kill_pid(pid)
         for _ in range(20):
             if not _port_busy():
@@ -446,7 +458,7 @@ def do_disconnect():
     # 自动连接可能在两个地方: 本窗口的线程, 或开机自启起的后台守护进程(占着锁端口)
     auto_in_window = _thr is not None and _thr.is_alive()
     auto_bg = False
-    if not auto_in_window and _port_busy():
+    if not auto_in_window and _background_daemon_pid() is not None:
         auto_bg = True
     if auto_in_window or auto_bg:
         try:
@@ -493,6 +505,9 @@ def do_disconnect():
 # ---------------------------------------------------------------- 主循环
 def main():
     init_console()
+    note = config.take_startup_notice()
+    if note:
+        print(("⚠ " if config.plaintext_state() == config.PLAINTEXT_FAILED else "✓ ") + note)
     if not config.has_credentials():
         print("账号密码还没配置。请打开界面 (SrunWlan.exe / gui.py) 填写, 或编辑 %s"
               % appdir.CONFIG_PATH)

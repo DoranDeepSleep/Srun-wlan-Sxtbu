@@ -7,6 +7,7 @@
   ac_id           接入控制器编号, 默认 4
   username        账号(学号)
   password        密码 —— 只在内存里是明文; 写盘时加密成 password_dpapi
+                  (旧版本/手动编辑留下的明文 password, 程序启动时会自动改成密文)
   password_dpapi  Windows DPAPI 密文(base64), 只有本机当前 Windows 用户能解开
   check_interval  自动连接的轮询秒数, 10-3600, 默认 30
 
@@ -20,7 +21,7 @@ import os
 
 import appdir
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 DEFAULTS = {
     "portal_host": "10.10.10.10",
@@ -89,21 +90,141 @@ def decrypt_password(b64):
     return out.decode("utf-8", "replace") if out else ""
 
 
+# ---------------------------------------------------------------- 明文密码
+# 盘上的明文密码状态, 给界面/控制台/守护看:
+#   ""          盘上没有明文密码
+#   "migrated"  发现了明文密码, 已自动改写成 DPAPI 密文
+#   "failed"    发现了明文密码, 但 DPAPI 加密失败, 原文件原样保留(明文还在)
+PLAINTEXT_NONE = ""
+PLAINTEXT_MIGRATED = "migrated"
+PLAINTEXT_FAILED = "failed"
+_plaintext_state = PLAINTEXT_NONE
+
+
+class PasswordEncryptError(Exception):
+    """保存时有密码, 但 DPAPI 加密失败。此时没有写盘, 原 config.json 保持不变。"""
+
+
+def plaintext_state():
+    return _plaintext_state
+
+
+_notice_shown = None
+
+
+def take_startup_notice():
+    """同 startup_notice(), 但同一种结果在本进程里只给一次。
+
+    守护每轮都会重新 load(), 加密一直失败时不能每轮都刷一遍日志。
+    """
+    global _notice_shown
+    if _plaintext_state == _notice_shown:
+        return ""
+    _notice_shown = _plaintext_state
+    return startup_notice()
+
+
+def startup_notice():
+    """启动时给用户看的一句话; 盘上本来就没有明文密码时返回空串。不含密码本身。"""
+    if _plaintext_state == PLAINTEXT_MIGRATED:
+        return "已把 config.json 里原来的明文密码改成 DPAPI 加密保存。"
+    if _plaintext_state == PLAINTEXT_FAILED:
+        return ("config.json 里的密码还是明文, 但 DPAPI 加密失败, 没能改成密文。"
+                "原文件保持不变, 密码没有丢, 程序照常使用这个密码。"
+                "可以稍后重启程序再试, 或在界面里重新保存一次。")
+    return ""
+
+
+def _read_raw():
+    """读盘上的原始 JSON 对象; 文件不存在/坏了/不是对象时返回 None。"""
+    try:
+        with open(appdir.CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _plain_of(raw):
+    """原始 JSON 里的明文密码; 没有则返回空串。"""
+    if not raw:
+        return ""
+    v = raw.get("password")
+    if v is None or isinstance(v, (dict, list, bool)):
+        return ""
+    return str(v)
+
+
+def _write_raw(data):
+    """原子写入(先写临时文件再替换), 避免写一半断电留下坏文件。"""
+    appdir.ensure()
+    tmp = appdir.CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, appdir.CONFIG_PATH)
+
+
+def _encrypt_checked(pwd):
+    """加密并马上解回来核对; 任何一步不对都返回空串。"""
+    try:
+        enc = encrypt_password(pwd)
+    except Exception:
+        return ""
+    if not enc:
+        return ""
+    try:
+        if decrypt_password(enc) != pwd:
+            return ""
+    except Exception:
+        return ""
+    return enc
+
+
+def _migrate_plaintext(raw):
+    """盘上有明文密码时, 尝试改写成 DPAPI 密文。返回迁移后的原始 JSON(失败时原样)。
+
+    只在加密成功、且密文能解回原密码时才改文件; 失败就一个字节都不动,
+    因为这份明文可能是密码唯一的一份。
+    """
+    global _plaintext_state
+    pwd = _plain_of(raw)
+    if not pwd:
+        if _plaintext_state == PLAINTEXT_FAILED:
+            _plaintext_state = PLAINTEXT_NONE      # 明文已经不在了(比如界面里重新保存过)
+        return raw
+    enc = _encrypt_checked(pwd)
+    if not enc:
+        _plaintext_state = PLAINTEXT_FAILED
+        return raw
+    disk = dict(raw)
+    disk["password"] = ""
+    disk["password_dpapi"] = enc
+    try:
+        # 加密要花一点时间, 写之前再确认文件没被别的进程(界面保存/另一个守护)改过
+        if _read_raw() != raw:
+            return raw
+        _write_raw(disk)
+    except OSError:
+        _plaintext_state = PLAINTEXT_FAILED
+        return raw
+    _plaintext_state = PLAINTEXT_MIGRATED
+    return disk
+
+
 def load():
     """读配置, 缺字段用默认值补齐, 文件坏了也不抛异常。
 
     盘上是 DPAPI 密文(password_dpapi)时, 顺手解回内存里的 password。
+    盘上还是明文 password(旧版本或手动编辑留下的)时, 自动改写成 DPAPI 密文;
+    加密失败则原文件不动, 内存里照样拿到明文密码。结果见 plaintext_state()。
     """
     cfg = dict(DEFAULTS)
-    try:
-        with open(appdir.CONFIG_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            for key in DEFAULTS:
-                if key in data and data[key] is not None:
-                    cfg[key] = data[key]
-    except (OSError, ValueError):
-        pass
+    raw = _read_raw()
+    if raw is not None:
+        raw = _migrate_plaintext(raw)
+        for key in DEFAULTS:
+            if key in raw and raw[key] is not None:
+                cfg[key] = raw[key]
     if not str(cfg.get("password") or "") and str(cfg.get("password_dpapi") or "").strip():
         cfg["password"] = decrypt_password(str(cfg["password_dpapi"]).strip())
     return cfg
@@ -113,24 +234,27 @@ def save(cfg):
     """原子写入, 避免写一半断电留下坏文件。
 
     盘上不存明文密码: 有密码就加密成 password_dpapi。
+    有密码但 DPAPI 加密失败时, 不写盘(绝不把明文密码写到盘上, 也不动原文件),
+    抛 PasswordEncryptError, 由调用方提示用户。
     返回值(内存副本)里 password 仍是明文, 方便调用方直接接着用。
     """
-    appdir.ensure()
+    global _plaintext_state
     merged = dict(DEFAULTS)
     merged.update({k: v for k, v in cfg.items() if k in DEFAULTS})
     pwd = str(merged.get("password") or "")
-    enc = encrypt_password(pwd) if pwd else ""
     disk = dict(merged)
-    if enc:
+    if pwd:
+        enc = _encrypt_checked(pwd)
+        if not enc:
+            raise PasswordEncryptError(
+                "DPAPI 加密失败, 为避免把明文密码写到盘上, 这次没有保存; 原配置文件保持不变")
         disk["password"] = ""
         disk["password_dpapi"] = enc
     else:
-        # 没有密码, 或 DPAPI 不可用(理论上只有非 Windows): 至少别把密码弄丢
         disk["password_dpapi"] = ""
-    tmp = appdir.CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(disk, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, appdir.CONFIG_PATH)
+    _write_raw(disk)
+    if not _plain_of(_read_raw()):
+        _plaintext_state = PLAINTEXT_NONE
     out = dict(disk)
     out["password"] = pwd
     return out

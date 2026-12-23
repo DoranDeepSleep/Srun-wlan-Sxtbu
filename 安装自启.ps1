@@ -12,8 +12,9 @@ $login = Join-Path $here 'srun_login.py'
 if (-not (Test-Path $watch)) { throw ('找不到 ' + $watch) }
 if (-not (Test-Path $login)) { throw ('找不到 ' + $login) }
 
-if (Select-String -Path $login -Pattern 'PASSWORD\s*=\s*"CHANGE_ME"' -Quiet) {
-    Write-Host '!! 请先编辑 srun_login.py，把 PASSWORD 改成你的真实密码，再运行本脚本。' -ForegroundColor Yellow
+$cfg = Join-Path $env:APPDATA 'SrunWlan\config.json'
+if (-not (Test-Path $cfg)) {
+    Write-Host '!! 还没有配置账号密码。请先打开界面填写并保存，再运行本脚本。' -ForegroundColor Yellow
     exit 1
 }
 
@@ -45,7 +46,7 @@ if (Test-Path $lnk) {
 }
 
 Write-Host '下次登录 Windows 时会在后台自动跑起来（不弹窗口）。'
-Write-Host ('日志: ' + (Join-Path $here 'srun_watch.log'))
+Write-Host ('日志: ' + (Join-Path $env:APPDATA 'SrunWlan\srun_watch.log'))
 Write-Host ''
 Write-Host '[关闭自启]  菜单里按 5，或运行:'
 Write-Host ('  Remove-ItemProperty -Path "' + $runKey + '" -Name SRunAutoLogin')

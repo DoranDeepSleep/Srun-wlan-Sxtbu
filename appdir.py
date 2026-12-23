@@ -21,6 +21,7 @@ def _base():
 APP_DIR = _base()
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 LOG_PATH = os.path.join(APP_DIR, "srun_watch.log")
+STATS_PATH = os.path.join(APP_DIR, "stats.json")
 
 
 def ensure():

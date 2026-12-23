@@ -20,6 +20,8 @@ from tkinter import ttk
 import config
 import core
 import srun_login as L
+import netcheck
+import stats
 
 FONT = "Microsoft YaHei UI"
 
@@ -103,13 +105,33 @@ def mask_user(name):
 
 
 def fmt_gb(n):
+    """按门户自己的流量进位显示已用流量。
+
+    本门户配置 TrafficCarry = 1000, 成功页用 formatFlow(sum_bytes, 1000) 显示「已用流量」。
+    按 1024 进位会把同一笔流量显示成更小的数, 例如门户的 2.04 TB 会显示成 1.86 TB。
+    升到更大单位的门槛仍和门户一致: 当前单位的数值达到 1024 才进位。
+    """
     try:
-        v = float(n) / (1024 ** 3)
+        flow = float(n)
     except (TypeError, ValueError):
         return "-"
-    if v >= 1024:
-        return "%.2f TB" % (v / 1024)
-    return "%.2f GB" % v
+    if flow != flow:  # NaN
+        return "-"
+    mode = 1000
+    promotion = 1024
+    units = ["B", "KB", "MB", "GB", "TB"]
+    if not flow:
+        return "0 B"
+    sign = "-" if flow < 0 else ""
+    flow = abs(flow)
+    for i, unit in enumerate(units):
+        low = mode ** i
+        high = mode ** (i + 1)
+        if low <= flow < high or i == len(units) - 1:
+            if i < len(units) - 1 and flow / low >= promotion:
+                return "%s%.2f %s" % (sign, flow / low / mode, units[i + 1])
+            return "%s%.2f %s" % (sign, flow / low, unit)
+    return "-"
 
 
 class RoundButton(tk.Canvas):
@@ -133,6 +155,9 @@ class RoundButton(tk.Canvas):
         self._hover = False
         self._press = False
         self._disabled = False
+        self._spinning = False
+        self._spin_angle = 0
+        self._spin_job = None
         f = tkfont.Font(font=self._font)
         h = height or (f.metrics("linespace") + 16)
         # 必须给个够用的"请求宽度", 否则放进 grid 会被压得连字都放不下
@@ -158,7 +183,15 @@ class RoundButton(tk.Canvas):
             base, fg, hover, active = self.KINDS[self._kind]
             fill = active if self._press else (hover if self._hover else base)
         round_rect(self, 0, 0, w, h, min(self._radius, h // 2), fill)
-        self.create_text(w / 2, h / 2, text=self._text, fill=fg, font=self._font)
+        if self._spinning:
+            r = max(5, min(w, h) // 2 - 8)
+            cx, cy = w / 2, h / 2
+            self.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#C7C7CC", width=2)
+            self.create_arc(cx - r, cy - r, cx + r, cy + r,
+                            start=self._spin_angle, extent=80,
+                            style="arc", outline=fg, width=2)
+        else:
+            self.create_text(w / 2, h / 2, text=self._text, fill=fg, font=self._font)
 
     def _on_enter(self, _):
         self._hover = True
@@ -186,6 +219,32 @@ class RoundButton(tk.Canvas):
         self._render()
         if was and inside and self._command:
             self._command()
+
+    def start_spin(self):
+        if self._spinning:
+            return
+        self._spinning = True
+        self._spin_angle = 90
+        self._render()
+        self._spin_job = self.after(60, self._tick_spin)
+
+    def _tick_spin(self):
+        self._spin_job = None
+        if not self._spinning:
+            return
+        self._spin_angle = (self._spin_angle - 30) % 360
+        self._render()
+        self._spin_job = self.after(60, self._tick_spin)
+
+    def stop_spin(self):
+        self._spinning = False
+        if self._spin_job is not None:
+            try:
+                self.after_cancel(self._spin_job)
+            except Exception:
+                pass
+            self._spin_job = None
+        self._render()
 
     # 让现有代码里的 btn.configure(text=.../state=...) 继续可用
     def configure(self, **kw):
@@ -276,6 +335,8 @@ class App(tk.Tk):
         self.geometry("576x692")
 
         self.cfg = config.load()
+        # 启动时若把明文密码改成了密文/加密失败, 等界面画好后再提示(见 _show_password_notice)
+        self._pwd_notice = config.take_startup_notice()
         self.q = queue.Queue()
         self.busy = False
         self.auto_state = False
@@ -287,6 +348,8 @@ class App(tk.Tk):
         self._dpid_pending = False
         # 「立即连接」最近几次点击的时间戳, 用来做连点保护
         self._click_ts = []
+        self._portal_alerted = False
+        self._portal_dialog = None
 
         self._build_style()
         self.setup_frame = tk.Frame(self, bg=C_BG)
@@ -296,6 +359,7 @@ class App(tk.Tk):
 
         if config.has_credentials(self.cfg):
             self._enter_main()
+            self._show_cached_state()
         else:
             self._show_setup(first_time=True)
 
@@ -303,6 +367,13 @@ class App(tk.Tk):
         self.after(600, self._tick)
         self.after(400, self._poll_status)
         self.after(120, lambda: round_window(self))
+        if self._pwd_notice:
+            self.after(300, self._show_password_notice)
+        self._tray = None
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(300, self._poll_show_request)
+        # 打开主界面时托盘要有图标; 之前被右键「退出」藏起的也要重新出现
+        self.after(200, self._ensure_tray_visible)
 
     # ------------------------------------------------------------ 样式
     def _build_style(self):
@@ -412,27 +483,37 @@ class App(tk.Tk):
                    check_interval=ival)
         try:
             self.cfg = config.save(cfg)
+        except config.PasswordEncryptError as e:
+            # 没写盘, 原配置不变; 设置页上没有提示条, 所以用弹窗告诉用户
+            from tkinter import messagebox
+            messagebox.showerror(
+                "保存失败",
+                "%s。\n\n请稍后重试; 如果一直失败, 检查当前 Windows 用户是否能正常使用 DPAPI。" % e,
+                parent=self)
+            return
         except OSError as e:
             self._toast("保存失败: %s" % e, "err")
             return
         L.apply_config(self.cfg)
         self._enter_main()
         self._poll_status(force=True)
+        # 守护在等待期间每秒都会看 config.json 有没有变, 包括 30 分钟的错误冷却,
+        # 发现变化就提前醒来重读, 所以保存后不用重启它。
         if core.port_busy():
-            # 守护虽然会自己重读配置, 但它可能正睡在 30 分钟的错误冷却里,
-            # 所以这里直接把它重启一遍, 新密码马上生效
-            self._toast("配置已保存, 正在重启自动连接 ...", "ok")
-            self._run(self._restart_daemon_for_config, "cfgsaved")
+            self._toast("配置已保存, 后台自动连接会在几秒内用上新配置", "ok")
+        else:
+            self._toast("配置已保存", "ok")
 
-    def _restart_daemon_for_config(self):
-        """让正在跑的守护换上新配置: 停掉再起。"""
-        ok, msg = core.stop_daemon()
-        if not ok:
-            return False, "重启自动连接失败: %s" % msg
-        ok, msg = core.start_daemon()
-        if not ok:
-            return False, "自动连接重启失败: %s" % msg
-        return True, "自动连接已用新配置重启"
+    def _show_password_notice(self):
+        """启动时明文密码的处理结果。失败用弹窗, 因为这时可能停在设置页, 看不到主界面的提示条。"""
+        note, self._pwd_notice = self._pwd_notice, ""
+        if not note:
+            return
+        if config.plaintext_state() == config.PLAINTEXT_FAILED:
+            from tkinter import messagebox
+            messagebox.showwarning("密码仍是明文", note, parent=self)
+        else:
+            self._toast(note, "ok")
 
     def _cancel_setup(self):
         if config.has_credentials(self.cfg):
@@ -471,6 +552,17 @@ class App(tk.Tk):
         self.lbl_detail = tk.Label(card.body, text=" ", font=(FONT, 10), bg=C_CARD,
                                    fg="#3C3C43", anchor="w", justify="left")
         self.lbl_detail.pack(fill="x", pady=(6, 0))
+        ping_row = tk.Frame(card.body, bg=C_CARD)
+        ping_row.pack(fill="x", pady=(4, 0))
+        self.lbl_ping = tk.Label(ping_row, text=" ", font=(FONT, 9), bg=C_CARD,
+                                 fg=C_MUTED, anchor="w", justify="left")
+        self.lbl_ping.pack(side="left")
+        self.lbl_ping_mark = tk.Label(ping_row, text="", font=(FONT, 9), bg=C_CARD,
+                                      fg=C_MUTED, anchor="w")
+        self.lbl_ping_mark.pack(side="left", padx=(6, 0))
+        self.lbl_stats = tk.Label(card.body, text="", font=(FONT, 9), bg=C_CARD,
+                                  fg=C_MUTED, anchor="w", justify="left")
+        self.lbl_stats.pack(fill="x", pady=(4, 0))
 
         # 两个开关(iOS 列表风格: 左标题 / 中间状态 / 右边小按钮)
         sw_card = Card(f, pad=16)
@@ -506,9 +598,11 @@ class App(tk.Tk):
         self.btn_disc = RoundButton(bar, text="断开连接", command=self.do_disconnect,
                                     kind="danger_soft", font=(FONT, 10))
         self.btn_disc.grid(row=0, column=1, sticky="ew", padx=(8, 0))
-        RoundButton(bar, text="刷新", command=lambda: self._poll_status(force=True),
-                    kind="secondary", font=(FONT, 10)).grid(
-            row=0, column=2, sticky="ew", padx=(8, 0))
+        self.btn_refresh = RoundButton(bar, text="刷新", command=self._manual_refresh,
+                                       kind="secondary", font=(FONT, 10))
+        self.btn_refresh.grid(row=0, column=2, sticky="ew", padx=(8, 0))
+        self._refreshing = False
+        self._refresh_started = 0.0
 
         # 提示条
         self.lbl_toast = tk.Label(f, text="", font=(FONT, 9), bg=C_BG, fg=C_MUTED, anchor="w")
@@ -561,11 +655,81 @@ class App(tk.Tk):
         self.after(6000, lambda: self.lbl_toast.configure(text=""))
 
     # ------------------------------------------------------------ 状态
-    def _set_state(self, text, color, ip="", detail=" "):
+    def _set_state(self, text, color, ip="", detail=" ", stats_line="", ping="", ping_ok=None, alert=False):
         self.lbl_state.configure(text=text, fg=color)
         self.lbl_dot.configure(fg=color)
         self.lbl_ip.configure(text=ip)
         self.lbl_detail.configure(text=detail)
+        if alert:
+            self.lbl_detail.configure(fg=C_ERR, font=(FONT, 10, "bold"))
+        else:
+            self.lbl_detail.configure(fg="#3C3C43", font=(FONT, 10))
+        if hasattr(self, "lbl_ping"):
+            self.lbl_ping.configure(text=ping or " ")
+        if hasattr(self, "lbl_ping_mark"):
+            if ping_ok is True:
+                self.lbl_ping_mark.configure(text="✓", fg=C_OK)
+            elif ping_ok is False:
+                self.lbl_ping_mark.configure(text="✗", fg=C_ERR)
+            else:
+                self.lbl_ping_mark.configure(text="", fg=C_MUTED)
+        if hasattr(self, "lbl_stats"):
+            self.lbl_stats.configure(text=stats_line or stats.format_summary())
+
+    def _manual_refresh(self):
+        """手动刷新: 按钮转圈, 查完再恢复, 让点击有反馈。"""
+        if self._refreshing:
+            return
+        self._refreshing = True
+        self._refresh_started = time.time()
+        try:
+            self.btn_refresh.start_spin()
+        except Exception:
+            pass
+        self._toast("正在刷新…", "info")
+        if not config.has_credentials(self.cfg):
+            self.after(600, lambda: self._finish_refresh(False))
+            return
+        self._run(self._work_status, "refresh")
+
+    def _finish_refresh(self, ok=True):
+        if not self._refreshing:
+            return
+        elapsed = time.time() - self._refresh_started
+        if elapsed < 0.6:
+            self.after(int((0.6 - elapsed) * 1000) + 20,
+                       lambda: self._finish_refresh(ok))
+            return
+        self._refreshing = False
+        try:
+            self.btn_refresh.stop_spin()
+        except Exception:
+            pass
+        if ok:
+            self._toast("已刷新", "ok")
+
+    def _show_cached_state(self):
+        """打开界面时先显示上次记下的状态, 不要每次都先闪「检测中」。
+
+        随后的状态查询只是读取门户状态, 不会登录, 也不计入「立即连接」的连点次数。
+        """
+        try:
+            state = stats.snapshot().get("last_state") or "unknown"
+        except Exception:
+            return
+        summary = ""
+        try:
+            summary = stats.format_summary()
+        except Exception:
+            pass
+        if state == "online":
+            self._set_state("已认证 · 可上网", C_OK, "", "", summary, "ping hao123", True)
+        elif state == "auth_only":
+            self._set_state("已认证 · 无法上网", C_WARN, "", "", summary, "ping hao123", False)
+        elif state == "portal_down":
+            self._set_state("门户不可达", C_ERR, "", "请检查WLAN或网线连接", summary, alert=True)
+        elif state == "offline":
+            self._set_state("未连接", C_MUTED, "", "", summary)
 
     def _poll_status(self, force=False):
         if not config.has_credentials(self.cfg):
@@ -577,17 +741,41 @@ class App(tk.Tk):
         self.after(4000, self._poll_status)
 
     def _work_status(self):
+        """查门户认证状态, 再查外网。返回 (kind, st, ip, err, net_detail)。
+
+        kind: online / auth_only / offline / portal_down
+        """
         op = L.new_opener()
         ip, acid, err = L.get_portal_ip(op)
         if err:
-            return ("offline", None, None, err)
+            try:
+                stats.note_state("portal_down")
+            except Exception:
+                pass
+            return ("portal_down", None, None, err, None)
         st = L.query_status(op, ip)
-        if L.is_ok(st):
-            return ("online", st, ip, None)
-        return ("offline", None, ip, None)
+        if not L.is_ok(st):
+            try:
+                stats.note_state("offline")
+            except Exception:
+                pass
+            return ("offline", st, ip, None, None)
+        ok, detail = netcheck.check_internet()
+        try:
+            stats.note_state("online" if ok else "auth_only")
+        except Exception:
+            pass
+        if ok:
+            return ("online", st, ip, None, detail)
+        return ("auth_only", st, ip, None, detail)
 
     def _on_status(self, res):
-        kind, st, ip, err = res
+        if not res or res[0] == "error":
+            msg = res[1] if res and len(res) > 1 else "状态查询失败"
+            self._toast("状态查询失败: %s" % msg, "err")
+            return
+        kind, st, ip, err, net_detail = (list(res) + [None, None, None, None, None])[:5]
+        snap_line = stats.format_summary()
         if kind == "online":
             name = (st.get("billing_name") or st.get("product_name")
                     or st.get("products_name") or "")
@@ -598,12 +786,27 @@ class App(tk.Tk):
                 det = "%s   %s" % (name, det)
             if bal:
                 det += "   余额 %s" % bal
-            self._set_state("在线", C_OK, ip or st.get("online_ip") or "", det)
-        elif kind == "offline":
-            if err:
-                self._set_state("门户不可达", C_ERR, "", err[:60])
-            else:
-                self._set_state("未连接", C_MUTED, ip or "", "点「立即连接」开始认证")
+            ping = "ping %s" % (net_detail or "hao123")
+            self._set_state("已认证 · 可上网", C_OK,
+                            ip or st.get("online_ip") or "", det, snap_line, ping, True)
+        elif kind == "auth_only":
+            det = "门户已认证, 但打不开外网"
+            if net_detail:
+                det += " (%s)" % net_detail[:80]
+            self._set_state("已认证 · 无法上网", C_WARN,
+                            ip or (st.get("online_ip") if st else "") or "",
+                            det, snap_line, "ping hao123", False)
+        elif kind == "portal_down":
+            self._set_state("门户不可达", C_ERR, "", "请检查WLAN或网线连接", snap_line,
+                            "ping hao123", False, alert=True)
+            if not self._portal_alerted:
+                self._portal_alerted = True
+                self._alert_portal_down()
+            return
+        else:
+            self._set_state("未连接", C_MUTED, ip or "",
+                            "点「立即连接」开始认证", snap_line, "ping hao123", False)
+        self._portal_alerted = False
 
     # ------------------------------------------------------------ 动作
     def _run(self, fn, tag):
@@ -626,6 +829,10 @@ class App(tk.Tk):
     def _handle(self, tag, payload):
         if tag == "status":
             self._on_status(payload)
+        elif tag == "refresh":
+            failed = (not payload) or (isinstance(payload, tuple) and payload and payload[0] == "error")
+            self._on_status(payload)
+            self._finish_refresh(not failed)
         elif tag == "connect":
             self.busy = False
             self.btn_conn.configure(state="normal")
@@ -645,11 +852,6 @@ class App(tk.Tk):
             ok, msg = payload
             self._toast(("✓ " if ok else "✗ ") + msg, "ok" if ok else "err")
             self._dpid_ts = 0.0          # 让下一次 tick 立刻重查 PID
-            self._tick()
-        elif tag == "cfgsaved":
-            ok, msg = payload
-            self._toast(("✓ " if ok else "✗ ") + msg, "ok" if ok else "err")
-            self._dpid_ts = 0.0
             self._tick()
         elif tag == "dpid":
             self._dpid_pending = False
@@ -813,7 +1015,23 @@ class App(tk.Tk):
             self.lbl_auto.configure(text="○ 未开启", fg=C_MUTED)
             self.btn_auto.configure(text="开启", state="normal")
         self._load_log()
+        self._sync_own_tray(busy)
         self.after(1000, self._tick)
+
+    def _sync_own_tray(self, daemon):
+        """界面自己挂的托盘图标只在守护没在跑时保留, 避免和守护的图标重复。
+
+        守护停掉后, 如果界面还开着(或藏着), 由界面补一个灰色图标。
+        """
+        try:
+            if daemon:
+                if self._tray is not None:
+                    self._tray.stop()
+                    self._tray = None
+            elif self._tray is None:
+                self._ensure_tray()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 日志
     def _load_log(self):
@@ -908,6 +1126,194 @@ class App(tk.Tk):
             z.writestr("diag.txt", "\n".join(info) + "\n")
 
 
+    def _on_close(self):
+        """关窗口: 守护在跑时只隐藏, 由守护的托盘图标再打开。
+
+        守护没在跑时, 才给这个界面自己加一个托盘图标。
+        以前每次关窗口都会再加一个图标, 托盘点开又会新起一个界面, 图标会越来越多。
+        守护进程不受影响。
+        """
+        if self._tray is not None:
+            self.withdraw()
+            return
+        daemon = False
+        try:
+            daemon = core.port_busy()
+        except Exception:
+            daemon = False
+        if daemon:
+            self.withdraw()
+            return
+        if self._ensure_tray():
+            self.withdraw()
+            try:
+                self._tray.set_tooltip("校园网自动连接(点图标打开)")
+            except Exception:
+                pass
+            return
+        self._quit_app()
+
+    def _ensure_tray_visible(self):
+        """主界面打开或被唤到前面时, 保证托盘里有图标。
+
+        守护在跑: 让守护的托盘清掉「用户藏起」标记并重新显示图标, 界面自己不再挂图标。
+        守护没在跑: 界面自己挂一个托盘图标(窗口开着也显示)。
+        """
+        try:
+            import tray as tray_mod
+        except Exception:
+            return
+        daemon = False
+        try:
+            daemon = core.port_busy()
+        except Exception:
+            daemon = False
+        if daemon:
+            if self._tray is not None:
+                # 守护后来又起来了: 去掉界面自己的图标, 避免托盘里出现两个
+                try:
+                    self._tray.stop()
+                except Exception:
+                    pass
+                self._tray = None
+            if not tray_mod.request_tray_show():
+                # 守护刚启动、托盘还没建好事件时稍后再试一次
+                self.after(1000, self._retry_tray_show)
+            return
+        if self._tray is not None:
+            try:
+                self._tray.restore_for_gui()
+            except Exception:
+                pass
+            return
+        self._ensure_tray()
+
+    def _retry_tray_show(self):
+        try:
+            import tray as tray_mod
+            if core.port_busy():
+                tray_mod.request_tray_show()
+        except Exception:
+            pass
+
+    def _poll_show_request(self):
+        """托盘或第二次启动要求显示主界面时, 把隐藏的窗口唤回来。"""
+        try:
+            import tray as tray_mod
+            if tray_mod.gui_quit_requested():
+                self._quit_app()
+                return
+            if tray_mod.gui_show_requested():
+                self._restore_from_tray()
+        except Exception:
+            pass
+        try:
+            self.after(300, self._poll_show_request)
+        except Exception:
+            pass
+
+    def _ensure_tray(self):
+        if self._tray is not None:
+            return True
+        try:
+            import tray as tray_mod
+        except Exception:
+            return False
+
+        def on_show():
+            self.after(0, self._restore_from_tray)
+
+        def on_exit():
+            self.after(0, self._quit_app)
+
+        icon = tray_mod.TrayIcon(tooltip="校园网自动连接",
+                                 on_show=on_show, on_exit=on_exit)
+        if not icon.start():
+            return False
+        self._tray = icon
+        try:
+            icon.set_state("stopped")   # 只有自动连接没在跑时界面才自己挂托盘: 灰色
+        except Exception:
+            pass
+        return True
+
+    def _alert_portal_down(self):
+        """门户不可达: 把主界面弹到前面, 再弹出带「知道了」的提醒。"""
+        self._restore_from_tray()
+        try:
+            self.attributes("-topmost", True)
+            self.lift()
+            self.after(800, lambda: self.attributes("-topmost", False))
+        except Exception:
+            pass
+        dlg = getattr(self, "_portal_dialog", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.lift()
+                    dlg.focus_force()
+                    return
+            except Exception:
+                pass
+        dlg = tk.Toplevel(self)
+        self._portal_dialog = dlg
+        dlg.title("门户不可达")
+        dlg.configure(bg=C_CARD)
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        tk.Label(dlg, text="门户不可达", font=(FONT, 14, "bold"),
+                 bg=C_CARD, fg=C_ERR).pack(padx=32, pady=(24, 8))
+        tk.Label(dlg, text="请检查WLAN或网线连接", font=(FONT, 11, "bold"),
+                 bg=C_CARD, fg=C_ERR).pack(padx=32, pady=(0, 18))
+
+        def close():
+            self._portal_dialog = None
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        RoundButton(dlg, text="知道了", command=close, kind="primary",
+                    font=(FONT, 10), height=34, width=96).pack(pady=(0, 22))
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        dlg.update_idletasks()
+        try:
+            self.update_idletasks()
+            x = self.winfo_rootx() + (self.winfo_width() - dlg.winfo_width()) // 2
+            y = self.winfo_rooty() + (self.winfo_height() - dlg.winfo_height()) // 3
+            dlg.geometry("+%d+%d" % (max(x, 0), max(y, 0)))
+        except Exception:
+            pass
+        try:
+            dlg.attributes("-topmost", True)
+            dlg.lift()
+            dlg.focus_force()
+        except Exception:
+            pass
+
+    def _restore_from_tray(self):
+        try:
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+        except Exception:
+            pass
+        try:
+            self._ensure_tray_visible()
+        except Exception:
+            pass
+
+    def _quit_app(self):
+        try:
+            if self._tray is not None:
+                self._tray.stop()
+        except Exception:
+            pass
+        self._tray = None
+        self.destroy()
+
+
+
 def write_diag():
     """--diag: 把运行时关键信息写到 %APPDATA%\\SrunWlan\\diag.txt (打包后无控制台, 排错用)。"""
     import appdir
@@ -939,6 +1345,12 @@ def main():
     if "--diag" in sys.argv:
         write_diag()
         return
+    try:
+        import tray as tray_mod
+        if not tray_mod.claim_gui_instance():
+            return
+    except Exception:
+        pass
     enable_dpi()
     App().mainloop()
 
